@@ -739,7 +739,7 @@ function fetchAccountNames() {
         result.push({id: accts[i].id(), name: accts[i].name()});
       }
       JSON.stringify(result);
-    `);
+    `, { timeout: 5000 }); // names are cosmetic: never let a slow Mail hold a tool call for 30s
     if (data) for (const a of data) fresh[a.id] = a.name;
   } catch (e) {}
   return fresh;
@@ -777,12 +777,6 @@ function getAccountNames() {
     refreshAccountNamesAsync();
   }
   return accountNameCache;
-}
-
-// Warm cache at startup (blocking, once) — guarded for testability
-function warmCaches() {
-  discoverInternalUuid();
-  accountNameCache = fetchAccountNames();
 }
 
 function accountFromUrl(url) {
@@ -1696,7 +1690,10 @@ async function main() {
 // Only run server + warm caches when executed directly, not when imported for testing
 const isDirectRun = process.argv[1] && import.meta.url.endsWith(process.argv[1].replace(/^\//, ""));
 if (isDirectRun) {
-  warmCaches();
-  startBackfill();
+  // Connect first: a blocking Mail call before the handshake made startup take 30s whenever
+  // Mail.app was slow, and the client gave up on the server. Warm the caches after, off the event loop.
   main().catch(console.error);
+  discoverInternalUuid();
+  refreshAccountNamesAsync();
+  startBackfill();
 }
