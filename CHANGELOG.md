@@ -1,0 +1,9 @@
+# Changelog
+
+## Unreleased (2026-10-17)
+
+- Added `cli/`: `amail`, a Rust CLI with `list`, `search` and `read`. Read-only. No send, delete or move.
+- One binary, two roles. From a shell it starts `Amail.app` through LaunchServices and relays the answer. Inside the app it reads the Envelope Index and `.emlx` files in-process. macOS then credits the app, not the terminal, so the terminal needs no Full Disk Access. Checked in the system log: the denial names `au.tamm.amail`.
+- The app runs only `search`, `list`, `read`, with fixed paths, a 0700 run dir it validates, and answer files made with `O_EXCL|O_NOFOLLOW`. It runs no other program.
+- `cli/build.sh` builds and signs `cli/target/Amail.app`. Same signer every build, ad-hoc refused. It installs nothing; install is `ditto cli/target/Amail.app ~/Applications/Amail.app`.
+- Not done: Full Disk Access for `Amail.app` (only Tamm can grant it), `attach`, `index`, `search --body`. The Node server is unchanged.

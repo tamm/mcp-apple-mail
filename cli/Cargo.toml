@@ -1,0 +1,16 @@
+[package]
+name = "amail"
+version = "0.1.0"
+edition = "2021"
+description = "Read-only Apple Mail reader (search, list, read). Never sends, never deletes."
+
+[dependencies]
+rusqlite = "0.32"
+mailparse = "0.15"
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+strip = true

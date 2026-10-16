@@ -1,0 +1,580 @@
+//! Read-only access to Mail's Envelope Index and .emlx files. No writes, no Mail calls.
+use rusqlite::{params_from_iter, types::Value, Connection, OpenFlags, OptionalExtension};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+pub const USAGE: &str = "usage:
+  amail list   [--mailbox M|*] [--account UUID] [--unread] [--since D] [--until D] [--oldest] [--limit N]
+  amail search TEXT [same flags]
+  amail read ID
+D is YYYY-MM-DD (local). Default mailbox INBOX, newest first, limit 10.";
+
+pub struct Paths {
+    pub mail_dir: PathBuf, // ~/Library/Mail/V10
+    pub index_db: PathBuf, // .../MailData/Envelope Index
+}
+
+impl Paths {
+    pub fn real(home: &Path) -> Paths {
+        Self::under(home.join("Library/Mail/V10"))
+    }
+    fn under(mail_dir: PathBuf) -> Paths {
+        Paths { index_db: mail_dir.join("MailData/Envelope Index"), mail_dir }
+    }
+    /// Test overrides. Never used inside the app bundle.
+    pub fn from_env(home: &Path) -> Paths {
+        let mut p = match std::env::var_os("AMAIL_MAIL_DIR") {
+            Some(d) => Self::under(d.into()),
+            None => Self::real(home),
+        };
+        if let Some(f) = std::env::var_os("AMAIL_INDEX_DB") {
+            p.index_db = f.into();
+        }
+        p
+    }
+}
+
+/// (exit code, stdout, stderr)
+pub fn run(cmd: &str, args: &[String], p: &Paths) -> (i32, String, String) {
+    let r = match cmd {
+        "list" | "search" => parse_query(cmd, args).and_then(|q| search(p, &q)),
+        "read" => match args {
+            [id] => id.parse::<i64>().map_err(|_| format!("bad id: {id}")).and_then(|id| read(p, id)),
+            _ => Err("read takes one ID".into()),
+        },
+        _ => Err(format!("bad command: {cmd}")),
+    };
+    match r {
+        Ok(out) => (0, out, String::new()),
+        Err(e) => (if e.starts_with("usage") || e.contains("takes") || e.starts_with("bad ") { 2 } else { 1 }, String::new(), format!("amail: {e}\n")),
+    }
+}
+
+// ---------- query ----------
+
+pub struct Q {
+    text: Option<String>,
+    mailbox: String,
+    account: Option<String>,
+    unread: bool,
+    since: Option<i64>,
+    until: Option<i64>,
+    limit: usize,
+    oldest: bool,
+}
+
+pub fn parse_query(cmd: &str, args: &[String]) -> Result<Q, String> {
+    let mut q = Q { text: None, mailbox: "INBOX".into(), account: None, unread: false, since: None, until: None, limit: 10, oldest: false };
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut val = |f: &str| it.next().cloned().ok_or(format!("bad flag: {f} needs a value"));
+        match a.as_str() {
+            "--mailbox" => q.mailbox = val(a)?,
+            "--account" => q.account = Some(val(a)?),
+            "--unread" => q.unread = true,
+            "--oldest" => q.oldest = true,
+            "--since" => q.since = Some(day(&val(a)?, false)?),
+            "--until" => q.until = Some(day(&val(a)?, true)?),
+            "--limit" => q.limit = val(a)?.parse().map_err(|_| "bad limit".to_string())?,
+            "--body" => return Err("bad flag: --body needs the FTS index (not built yet)".into()),
+            f if f.starts_with("--") => return Err(format!("bad flag: {f}")),
+            t if cmd == "search" && q.text.is_none() => q.text = Some(t.to_string()),
+            t => return Err(format!("bad argument: {t}")),
+        }
+    }
+    if cmd == "search" && q.text.is_none() {
+        return Err("usage: search needs TEXT".into());
+    }
+    Ok(q)
+}
+
+struct Msg {
+    id: i64,
+    subject: String,
+    from: String,
+    ts: i64,
+    mailbox: String,
+}
+
+fn open(p: &Paths) -> Result<Connection, String> {
+    let db = Connection::open_with_flags(&p.index_db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+        .map_err(|e| format!("cannot open Envelope Index: {e}"))?;
+    db.busy_timeout(Duration::from_secs(3)).map_err(|e| e.to_string())?;
+    Ok(db)
+}
+
+fn like_escape(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+}
+
+/// One of the two ways Mail files a message: label join (Gmail INBOX) or its own mailbox column.
+fn rows(db: &Connection, q: &Q, label: bool) -> rusqlite::Result<Vec<Msg>> {
+    let (col, join) = if label {
+        ("ml", "JOIN labels l ON l.message_id = m.ROWID JOIN mailboxes ml ON ml.ROWID = l.mailbox_id")
+    } else {
+        ("mb", "JOIN mailboxes mb ON mb.ROWID = m.mailbox")
+    };
+    let mut w = vec!["m.deleted = 0".to_string()];
+    let mut p: Vec<Value> = vec![];
+    if q.mailbox != "*" {
+        let enc = q.mailbox.split('/').map(pct_encode).collect::<Vec<_>>().join("/");
+        w.push(format!("{col}.url LIKE ? ESCAPE '\\'"));
+        p.push(format!("%/{}", like_escape(&enc)).into());
+    }
+    if let Some(a) = &q.account {
+        w.push(format!("{col}.url LIKE ? ESCAPE '\\'"));
+        p.push(format!("%{}%", like_escape(a)).into());
+    }
+    if let Some(t) = &q.text {
+        w.push("(s.subject LIKE ? ESCAPE '\\' OR a.address LIKE ? ESCAPE '\\' OR a.comment LIKE ? ESCAPE '\\')".into());
+        for _ in 0..3 {
+            p.push(format!("%{}%", like_escape(t)).into());
+        }
+    }
+    if q.unread {
+        w.push("m.read = 0".into());
+    }
+    if let Some(t) = q.since {
+        w.push("m.date_received >= ?".into());
+        p.push(t.into());
+    }
+    if let Some(t) = q.until {
+        w.push("m.date_received <= ?".into());
+        p.push(t.into());
+    }
+    p.push((q.limit as i64).into());
+    let sql = format!(
+        "SELECT m.ROWID, COALESCE(m.subject_prefix, '') || COALESCE(s.subject, ''), a.address, a.comment, m.date_received, {col}.url
+         FROM messages m {join}
+         JOIN subjects s ON s.ROWID = m.subject JOIN addresses a ON a.ROWID = m.sender
+         WHERE {} GROUP BY m.ROWID ORDER BY m.date_received {} LIMIT ?",
+        w.join(" AND "),
+        if q.oldest { "ASC" } else { "DESC" }
+    );
+    let mut st = db.prepare(&sql)?;
+    let out = st
+        .query_map(params_from_iter(p), |r| {
+            let addr: Option<String> = r.get(2)?;
+            let name: Option<String> = r.get(3)?;
+            let (addr, name) = (addr.unwrap_or_default(), name.unwrap_or_default());
+            let from = match (name.is_empty(), addr.is_empty()) {
+                (false, false) => format!("{name} <{addr}>"),
+                (false, true) => name,
+                _ => addr,
+            };
+            Ok(Msg {
+                id: r.get(0)?,
+                subject: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                from,
+                ts: r.get::<_, Option<f64>>(4)?.unwrap_or(0.0) as i64,
+                mailbox: url_mailbox(&r.get::<_, Option<String>>(5)?.unwrap_or_default()),
+            })
+        })?
+        .collect();
+    out
+}
+
+fn search(p: &Paths, q: &Q) -> Result<String, String> {
+    let db = open(p)?;
+    let mut all = rows(&db, q, true).map_err(|e| e.to_string())?;
+    all.extend(rows(&db, q, false).map_err(|e| e.to_string())?);
+    all.sort_by_key(|m| if q.oldest { m.ts } else { -m.ts }); // stable: label rows win a tie
+    let mut seen = std::collections::HashSet::new();
+    all.retain(|m| seen.insert(m.id));
+    all.truncate(q.limit);
+    Ok(all
+        .iter()
+        .map(|m| format!("{} | {} | {} | {} | #{}\n", fmt_local(m.ts), m.mailbox, one_line(&m.from), one_line(&m.subject), m.id))
+        .collect())
+}
+
+fn one_line(s: &str) -> String {
+    let s: String = s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    if s.trim().is_empty() { "(none)".into() } else { s }
+}
+
+// ---------- read ----------
+
+fn read(p: &Paths, id: i64) -> Result<String, String> {
+    let db = open(p)?;
+    let url: Option<String> = db
+        .query_row(
+            "SELECT mb.url FROM messages m JOIN mailboxes mb ON mb.ROWID = m.mailbox WHERE m.ROWID = ? AND m.deleted = 0",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let url = url.ok_or(format!("email {id} not found"))?;
+    let path = find_emlx(p, &url, id).ok_or(format!("email {id} not found on disk; open it once in Mail"))?;
+    let raw = fs::read(&path).map_err(|e| format!("cannot read message file: {e}"))?;
+    let (subject, from, to, cc, date, body) = parse_emlx(&raw)?;
+    let mut st = db.prepare("SELECT name FROM attachments WHERE message = ?").map_err(|e| e.to_string())?;
+    let att: Vec<String> = st
+        .query_map([id], |r| r.get::<_, Option<String>>(0))
+        .and_then(|r| r.collect::<Result<Vec<_>, _>>())
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|n| one_line(&n.unwrap_or_default()))
+        .collect();
+    let mut o = format!("Subject: {}\nFrom: {from}\nTo: {to}\n", if subject.is_empty() { "(no subject)" } else { &subject });
+    if !cc.is_empty() {
+        o += &format!("Cc: {cc}\n");
+    }
+    o += &format!("Date: {date}\n");
+    if !att.is_empty() {
+        o += &format!("Attachments ({}):\n", att.len());
+        for n in att {
+            o += &format!("  - {n}\n");
+        }
+    }
+    Ok(format!("{o}\n{}\n", body.trim()))
+}
+
+fn parse_emlx(raw: &[u8]) -> Result<(String, String, String, String, String, String), String> {
+    let nl = raw.iter().position(|&b| b == b'\n').ok_or("bad emlx")?;
+    let n: usize = std::str::from_utf8(&raw[..nl]).map_err(|_| "bad emlx")?.trim().parse().map_err(|_| "bad emlx")?;
+    let msg = &raw[nl + 1..raw.len().min(nl + 1 + n)];
+    let m = mailparse::parse_mail(msg).map_err(|e| format!("cannot parse message: {e}"))?;
+    use mailparse::MailHeaderMap;
+    let h = |k: &str| m.headers.get_first_value(k).unwrap_or_default();
+    let body = text_of(&m, "text/plain").or_else(|| text_of(&m, "text/html").map(|h| html_to_text(&h))).unwrap_or_default();
+    Ok((h("Subject"), h("From"), h("To"), h("Cc"), h("Date"), body))
+}
+
+/// First non-attachment part of this MIME type, decoded.
+fn text_of(m: &mailparse::ParsedMail, mime: &str) -> Option<String> {
+    if m.subparts.is_empty() {
+        let attached = m.get_content_disposition().disposition == mailparse::DispositionType::Attachment;
+        return (m.ctype.mimetype.eq_ignore_ascii_case(mime) && !attached).then(|| m.get_body().ok()).flatten();
+    }
+    m.subparts.iter().find_map(|s| text_of(s, mime))
+}
+
+pub fn html_to_text(h: &str) -> String {
+    let low = h.to_ascii_lowercase();
+    let (mut out, mut i) = (String::new(), 0);
+    while i < h.len() {
+        let Some(lt) = h[i..].find('<') else { break };
+        out.push_str(&h[i..i + lt]);
+        i += lt;
+        let Some(gt) = h[i..].find('>') else { break };
+        let tag = low[i + 1..i + gt].trim();
+        let closing = tag.starts_with('/');
+        let name = tag.trim_start_matches('/').split(|c: char| c.is_whitespace() || c == '/').next().unwrap_or("");
+        i += gt + 1;
+        match (name, closing) {
+            ("style" | "script", false) => match low[i..].find(&format!("</{name}")) {
+                Some(e) => i += e,
+                None => break,
+            },
+            ("br", _) => out.push('\n'),
+            ("p", true) => out.push_str("\n\n"),
+            ("div" | "tr" | "li", true) => out.push('\n'),
+            _ => {}
+        }
+    }
+    let rest = &h[i.min(h.len())..];
+    if !rest.contains('<') {
+        out.push_str(rest);
+    }
+    let mut t = out;
+    for (a, b) in [("&nbsp;", " "), ("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&#39;", "'"), ("&amp;", "&")] {
+        t = t.replace(a, b);
+    }
+    while t.contains("\n\n\n") {
+        t = t.replace("\n\n\n", "\n\n");
+    }
+    t.trim().to_string()
+}
+
+// ---------- on-disk locations ----------
+
+fn find_emlx(p: &Paths, url: &str, id: i64) -> Option<PathBuf> {
+    let (acct, segs) = split_url(url)?;
+    let mut d = p.mail_dir.join(acct);
+    for s in segs {
+        d.push(format!("{}.mbox", pct_decode(&s)));
+    }
+    let data = d.join(internal_uuid(&p.mail_dir)?).join("Data");
+    shard_dirs(&data, 0).into_iter().find_map(|s| {
+        [format!("{id}.emlx"), format!("{id}.partial.emlx")].iter().map(|n| s.join("Messages").join(n)).find(|f| f.is_file())
+    })
+}
+
+/// "imap://ACCT-UUID/a/b" -> ("ACCT-UUID", ["a", "b"])
+fn split_url(url: &str) -> Option<(String, Vec<String>)> {
+    let rest = url.split_once("://")?.1;
+    let (acct, path) = rest.split_once('/')?;
+    (!acct.is_empty() && acct.chars().all(|c| c.is_ascii_hexdigit() || c == '-') && !path.is_empty())
+        .then(|| (acct.to_string(), path.split('/').map(String::from).collect()))
+}
+
+fn url_mailbox(url: &str) -> String {
+    pct_decode(url.rsplit('/').next().unwrap_or(""))
+}
+
+fn is_uuid(s: &str) -> bool {
+    s.len() >= 9 && s.as_bytes()[8] == b'-' && s[..8].chars().all(|c| c.is_ascii_hexdigit())
+}
+
+fn subdirs(d: &Path) -> Vec<(String, PathBuf)> {
+    let mut v: Vec<_> = fs::read_dir(d)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+        .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+        .collect();
+    v.sort();
+    v
+}
+
+/// The store UUID directory that sits under every account's .mbox.
+fn internal_uuid(mail_dir: &Path) -> Option<String> {
+    for (_, ad) in subdirs(mail_dir).into_iter().filter(|(n, _)| is_uuid(n)) {
+        for (_, md) in subdirs(&ad).into_iter().filter(|(n, _)| n.ends_with(".mbox")) {
+            if let Some((u, _)) = subdirs(&md).into_iter().find(|(n, _)| is_uuid(n)) {
+                return Some(u);
+            }
+        }
+    }
+    None
+}
+
+/// Data/, Data/X/, Data/X/Y/ ... (numeric dirs only, no fixed ranges).
+fn shard_dirs(d: &Path, depth: usize) -> Vec<PathBuf> {
+    let mut out = vec![d.to_path_buf()];
+    if depth < 4 {
+        for (n, p) in subdirs(d) {
+            if n.chars().all(|c| c.is_ascii_digit()) {
+                out.extend(shard_dirs(&p, depth + 1));
+            }
+        }
+    }
+    out
+}
+
+// ---------- small helpers ----------
+
+fn pct_encode(s: &str) -> String {
+    s.bytes()
+        .map(|b| if b.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") })
+        .collect()
+}
+
+fn pct_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let (mut o, mut i) = (Vec::new(), 0);
+    while i < b.len() {
+        match b.get(i + 1..i + 3).and_then(|h| std::str::from_utf8(h).ok()).and_then(|h| u8::from_str_radix(h, 16).ok()) {
+            Some(v) if b[i] == b'%' => {
+                o.push(v);
+                i += 3;
+            }
+            _ => {
+                o.push(b[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&o).into_owned()
+}
+
+/// YYYY-MM-DD in local time: start of day, or its last second.
+fn day(s: &str, end: bool) -> Result<i64, String> {
+    let bad = || format!("bad date: {s} (want YYYY-MM-DD)");
+    let n: Vec<i32> = s.split('-').map(|p| p.parse().map_err(|_| bad())).collect::<Result<_, _>>()?;
+    let [y, m, d] = n[..] else { return Err(bad()) };
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    (tm.tm_year, tm.tm_mon, tm.tm_mday, tm.tm_isdst) = (y - 1900, m - 1, d, -1);
+    if end {
+        (tm.tm_hour, tm.tm_min, tm.tm_sec) = (23, 59, 59);
+    }
+    let t = unsafe { libc::mktime(&mut tm) };
+    if t == -1 || tm.tm_mday != d || tm.tm_mon != m - 1 { Err(bad()) } else { Ok(t as i64) }
+}
+
+fn fmt_local(ts: i64) -> String {
+    if ts == 0 {
+        return "-".into();
+    }
+    let t = ts as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    unsafe { libc::localtime_r(&t, &mut tm) };
+    format!("{:04}-{:02}-{:02} {:02}:{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ACCT_G: &str = "AAAAAAAA-0000-0000-0000-000000000001"; // Gmail-style: labels
+    const ACCT_I: &str = "BBBBBBBB-0000-0000-0000-000000000002"; // direct mailboxes
+    const STORE: &str = "CCCCCCCC-0000-0000-0000-000000000003";
+
+    fn t(date: &str) -> i64 {
+        day(date, false).unwrap() + 3600
+    }
+
+    /// Made-up data only. Layout mirrors the real Envelope Index tables the reader touches.
+    fn fixture() -> (tempfile::TempDir, Paths) {
+        let dir = tempfile::tempdir().unwrap();
+        let mail = dir.path().join("V10");
+        fs::create_dir_all(mail.join("MailData")).unwrap();
+        let p = Paths::under(mail);
+        let db = Connection::open(&p.index_db).unwrap();
+        db.execute_batch(
+            "CREATE TABLE messages (ROWID INTEGER PRIMARY KEY, subject INTEGER, subject_prefix TEXT, sender INTEGER,
+               mailbox INTEGER, date_received INTEGER, read INTEGER, flagged INTEGER, deleted INTEGER);
+             CREATE TABLE subjects (ROWID INTEGER PRIMARY KEY, subject TEXT);
+             CREATE TABLE addresses (ROWID INTEGER PRIMARY KEY, address TEXT, comment TEXT);
+             CREATE TABLE mailboxes (ROWID INTEGER PRIMARY KEY, url TEXT);
+             CREATE TABLE labels (message_id INTEGER, mailbox_id INTEGER);
+             CREATE TABLE attachments (ROWID INTEGER PRIMARY KEY, message INTEGER, attachment_id TEXT, name TEXT);",
+        )
+        .unwrap();
+        for (i, u) in [
+            format!("imap://{ACCT_G}/%5BGmail%5D/All%20Mail"),
+            format!("imap://{ACCT_G}/INBOX"),
+            format!("imap://{ACCT_I}/INBOX"),
+            format!("imap://{ACCT_I}/Archive"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            db.execute("INSERT INTO mailboxes VALUES (?, ?)", (i as i64 + 1, u)).unwrap();
+        }
+        db.execute_batch(
+            "INSERT INTO addresses VALUES (1, 'ann@example.test', 'Ann Example'), (2, 'bob@example.test', NULL);
+             INSERT INTO subjects VALUES (1,'Label one'),(2,'Direct two'),(3,'Pipe | in subject'),(4,'Gone four'),(5,'Archive five'),(6,'100% sure'),(7,'Plain six');",
+        )
+        .unwrap();
+        // id, subject, mailbox, date, read, deleted
+        let msgs = [
+            (1, 1, 1, t("2025-11-10"), 0, 0), // Gmail: All Mail + INBOX label
+            (2, 2, 3, t("2025-11-20"), 1, 0), // direct INBOX
+            (3, 3, 3, t("2025-12-01"), 0, 0), // pipe in subject
+            (4, 4, 3, t("2025-12-02"), 0, 1), // deleted
+            (5, 5, 4, t("2025-11-25"), 0, 0), // Archive
+            (6, 6, 3, t("2025-11-26"), 0, 0), // literal percent
+            (7, 7, 3, t("2025-11-27"), 0, 0), // no .emlx
+        ];
+        for (id, s, mb, d, rd, del) in msgs {
+            db.execute(
+                "INSERT INTO messages VALUES (?, ?, NULL, ?, ?, ?, ?, 0, ?)",
+                (id, s, if id == 2 { 2 } else { 1 }, mb, d, rd, del),
+            )
+            .unwrap();
+        }
+        db.execute("INSERT INTO labels VALUES (1, 2)", ()).unwrap();
+        db.execute("INSERT INTO attachments VALUES (1, 2, 'a1', 'plan.pdf')", ()).unwrap();
+        (dir, p)
+    }
+
+    fn lines(p: &Paths, cmd: &str, a: &[&str]) -> Vec<String> {
+        let a: Vec<String> = a.iter().map(|s| s.to_string()).collect();
+        let (code, out, err) = run(cmd, &a, p);
+        assert_eq!(code, 0, "{err}");
+        out.lines().map(String::from).collect()
+    }
+    fn ids(l: &[String]) -> Vec<&str> {
+        l.iter().map(|x| x.rsplit(" | #").next().unwrap()).collect()
+    }
+
+    #[test]
+    fn label_join_and_direct_mailbox_both_found_deleted_hidden() {
+        let (_d, p) = fixture();
+        let l = lines(&p, "list", &["--oldest", "--limit", "20"]);
+        // 1 via label, 2/3/6/7 direct INBOX; 4 is deleted; 5 is Archive
+        assert_eq!(ids(&l), ["1", "2", "6", "7", "3"]);
+        assert!(l[0].contains(" | INBOX | Ann Example <ann@example.test> | Label one | #1"));
+    }
+
+    #[test]
+    fn pipe_in_subject_keeps_id_last() {
+        let (_d, p) = fixture();
+        let l = lines(&p, "search", &["Pipe"]);
+        assert_eq!(l.len(), 1);
+        assert!(l[0].ends_with(" | Pipe | in subject | #3"));
+    }
+
+    #[test]
+    fn filters_unread_since_until_mailbox_limit() {
+        let (_d, p) = fixture();
+        assert_eq!(ids(&lines(&p, "list", &["--unread", "--oldest", "--limit", "20"])), ["1", "6", "7", "3"]);
+        assert_eq!(ids(&lines(&p, "list", &["--since", "2025-11-15", "--until", "2025-11-26", "--oldest"])), ["2", "6"]);
+        assert_eq!(ids(&lines(&p, "list", &["--mailbox", "Archive"])), ["5"]);
+        assert_eq!(ids(&lines(&p, "list", &["--limit", "2"])), ["3", "7"]);
+        assert_eq!(ids(&lines(&p, "list", &["--mailbox", "*", "--account", ACCT_I, "--oldest", "--limit", "20"])), ["2", "5", "6", "7", "3"]);
+    }
+
+    #[test]
+    fn search_by_sender_and_literal_percent() {
+        let (_d, p) = fixture();
+        assert_eq!(ids(&lines(&p, "search", &["Ann Example", "--oldest", "--limit", "20"])), ["1", "6", "7", "3"]);
+        assert_eq!(ids(&lines(&p, "search", &["bob@"])), ["2"]);
+        assert_eq!(ids(&lines(&p, "search", &["100%"])), ["6"]);
+        assert!(lines(&p, "search", &["nothing-matches-this"]).is_empty());
+    }
+
+    #[test]
+    fn bad_arguments_exit_2() {
+        let (_d, p) = fixture();
+        for a in [&["--body"][..], &["--limit", "x"], &["--since", "2025-02-31"], &["--nope"], &["--limit"]] {
+            let a: Vec<String> = a.iter().map(|s| s.to_string()).collect();
+            assert_eq!(run("list", &a, &p).0, 2, "{a:?}");
+        }
+        assert_eq!(run("search", &[], &p).0, 2);
+        assert_eq!(run("read", &["x".into()], &p).0, 2);
+        assert_eq!(run("send", &[], &p).0, 2);
+    }
+
+    #[test]
+    fn missing_database_is_an_error_not_a_panic() {
+        let p = Paths::under("/nonexistent/V10".into());
+        let (code, _, err) = run("list", &[], &p);
+        assert_eq!(code, 1);
+        assert!(err.contains("cannot open Envelope Index"));
+    }
+
+    fn emlx(rfc: &str) -> Vec<u8> {
+        format!("{}\n{rfc}\n<?xml version=\"1.0\"?><plist/>", rfc.len()).into_bytes()
+    }
+    fn put(p: &Paths, shard: &str, name: &str, rfc: &str) {
+        let d = p.mail_dir.join(ACCT_I).join("INBOX.mbox").join(STORE).join("Data").join(shard).join("Messages");
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join(name), emlx(rfc)).unwrap();
+    }
+
+    #[test]
+    fn read_plain_html_fallback_partial_and_missing() {
+        let (_d, p) = fixture();
+        put(&p, "1/2", "2.emlx", "Subject: =?UTF-8?B?Q2Fmw6k=?=\r\nFrom: Ann <ann@example.test>\r\nTo: me@example.test\r\nDate: Mon, 20 Nov 2025 10:00:00 +1030\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nCaf=C3=A9 body\r\n");
+        let (code, out, err) = run("read", &["2".into()], &p);
+        assert_eq!(code, 0, "{err}");
+        assert!(out.starts_with("Subject: Café\nFrom: Ann <ann@example.test>\nTo: me@example.test\nDate: Mon, 20 Nov 2025 10:00:00 +1030\nAttachments (1):\n  - plan.pdf\n\nCafé body\n"), "{out}");
+
+        put(&p, "0", "3.partial.emlx", "Subject: H\r\nFrom: a@example.test\r\nContent-Type: multipart/alternative; boundary=\"b1\"\r\n\r\n--b1\r\nContent-Type: text/html\r\n\r\n<style>x{}</style><p>Hello &amp; <b>bye</b></p><div>two</div>\r\n--b1--\r\n");
+        let (code, out, _) = run("read", &["3".into()], &p);
+        assert_eq!(code, 0);
+        assert!(out.ends_with("\nHello & bye\n\ntwo\n"), "{out:?}");
+
+        let (code, _, err) = run("read", &["7".into()], &p);
+        assert_eq!((code, err.contains("not found on disk")), (1, true));
+        assert!(run("read", &["4".into()], &p).2.contains("not found")); // deleted row
+        assert!(run("read", &["99".into()], &p).2.contains("not found"));
+    }
+
+    #[test]
+    fn html_and_helpers() {
+        assert_eq!(html_to_text("a<br>b<script>x<1</script>c &lt;d&gt; &amp;lt;"), "a\nbc <d> &lt;");
+        assert_eq!(pct_decode(&pct_encode("[Gmail] x/é")), "[Gmail] x/é");
+        assert_eq!(url_mailbox("imap://A/%5BGmail%5D/All%20Mail"), "All Mail");
+        assert_eq!(fmt_local(day("2025-11-15", false).unwrap()), "2025-11-15 00:00");
+        assert_eq!(fmt_local(day("2025-11-15", true).unwrap()), "2025-11-15 23:59");
+        assert!(day("2025-13-01", false).is_err());
+        assert!(is_uuid(STORE) && !is_uuid("Data"));
+    }
+}

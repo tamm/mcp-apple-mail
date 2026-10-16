@@ -1,6 +1,6 @@
 # Plan: replace the MCP server with a Rust CLI and a skill
 
-Plan only, 2026-10-04. Nothing built.
+Plan 2026-10-04. Built 2026-10-17: `search` (no `--body`), `list`, `read`. Not built: `attach`, `index`, FTS.
 ## Why
 
 - Each session spawns its own Node server (RAM). A CLI costs nothing idle. A slow Mail froze the server (fixed in c5d0bde).
@@ -62,9 +62,12 @@ Plan only, 2026-10-04. Nothing built.
 - No mail text in any fixture, log or commit.
 
 ## Build and install
-- `cargo build --release --manifest-path cli/Cargo.toml`, then `cargo test`.
-- Install: `cargo install --path cli --root ~/.local` gives `~/.local/bin/amail`.
-- Needs Full Disk Access for the host terminal.
+- `cd cli && cargo test`, then `APPLE_MAIL_SIGN_ID=<cert hash> sh build.sh` (first build; after that it reuses the last signer). Makes `cli/target/Amail.app` and `cli/target/amail`. It installs nothing.
+- Install the app: `ditto cli/target/Amail.app ~/Applications/Amail.app`. `amail` looks in `~/Applications` first, then beside itself.
+- Full Disk Access goes to `Amail.app` only (System Settings > Privacy & Security > Full Disk Access, "+", switch on). The terminal gets none.
+- Why: macOS checks the process LaunchServices started, not the shell's. `amail` from a shell starts `Amail.app` (`open -W -n -a`), the app does the read in-process and answers through a 0700 run dir under `~/.mcp-apple-mail/run/`. No daemon, no LaunchAgent, no socket.
+- The app runs only `search`, `list`, `read`. Same signer every build or the grant is lost. Ad-hoc signing is refused.
+- Put `cli/target/amail` on PATH (any copy works; it holds no grant).
 
 ## Open
 - Does Tamm want drafts and archive from Claude? If no, drop phase 2 and the MCP at cut-over. Delete `index.js` then.
