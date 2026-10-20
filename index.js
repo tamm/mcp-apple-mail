@@ -4,7 +4,7 @@ import {
   CallToolRequestSchema,
   ListToolsRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
-import { execSync, exec } from "child_process";
+import { execSync, execFileSync, exec } from "child_process";
 import { marked } from "marked";
 import { readFileSync, writeFileSync, unlinkSync, accessSync, readdirSync, existsSync, mkdirSync, statSync, copyFileSync, constants as fsConst } from "fs";
 import { join, basename, extname } from "path";
@@ -985,12 +985,35 @@ function ftsStatusLine(stats) {
   return `Index: ${pct}% complete — ${indexed.toLocaleString()}/${total.toLocaleString()} indexed, ${pending.toLocaleString()} queued. Results may be incomplete.`;
 }
 
+const AMAIL = join(import.meta.dirname, "cli/target/amail");
+
+function searchViaAmail(args, mailbox, limit) {
+  const a = ["search", args?.query || "", "--mailbox", mailbox, "--limit", String(limit)];
+  if (args?.after) a.push("--since", args.after);
+  if (args?.before) a.push("--until", args.before);
+  if (args?.unread_only) a.push("--unread");
+  if (args?.sort === "asc") a.push("--oldest");
+  if (args?.account) {
+    const uuid = Object.entries(getAccountNames()).find(([, name]) => name === args.account)?.[0];
+    if (uuid) a.push("--account", uuid);
+  }
+  try {
+    const out = execFileSync(AMAIL, a, { encoding: "utf-8", maxBuffer: 10 * 1024 * 1024, timeout: 30000 }).trim();
+    return ok(out || (args?.query ? `No emails matching "${args.query}".` : "No emails found."));
+  } catch (e) {
+    return err(`amail failed: ${(e.stderr || e.message || "").slice(0, 200)}`);
+  }
+}
+
 function handleSearchEmails(args) {
   const query = args?.query || null;
   const mailboxName = args?.mailbox || "INBOX";
   const accountName = args?.account || null;
   const limit = args?.limit || 10;
   const sortDir = args?.sort === "asc" ? "ASC" : "DESC";
+
+  // Terminals lack Full Disk Access, so sqlite3 is denied. Amail.app holds the grant; go through it.
+  if (existsSync(AMAIL)) return searchViaAmail(args, mailboxName, limit);
 
   // Resolve mailbox filter: match by last URL segment (URL-encoded in the DB)
   const encodedMbox = encodeURIComponent(mailboxName).replace(/'/g, "''");
@@ -1669,6 +1692,7 @@ export {
   extractTextFromMultipart,
   parseEmlx,
   handleCompose,
+  handleSearchEmails,
   handleIndexNow,
   ftsIndexStats,
   findEmlxPath,

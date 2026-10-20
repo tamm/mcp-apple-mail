@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-10-21
+
+- `search_emails` now runs `cli/target/amail search` when that binary exists. Terminals no longer hold Full Disk Access to Mail's folder, so the direct `sqlite3` read failed on every query ("authorization denied"). Output is amail's line format (`... | #ID`). The sqlite path remains the fallback when no binary is built. `get_email`, `search_body` and the other tools are unchanged.
+- Exported `handleSearchEmails` for tests.
+
 ## Unreleased (2026-10-17)
 
 - Added `cli/`: `amail`, a Rust CLI with `list`, `search` and `read`. Read-only. No send, delete or move.
