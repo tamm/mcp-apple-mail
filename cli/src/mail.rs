@@ -8,6 +8,7 @@ pub const USAGE: &str = "usage:
   amail list   [--mailbox M|*] [--account UUID] [--unread] [--since D] [--until D] [--oldest] [--limit N]
   amail search TEXT [same flags]
   amail read ID
+  amail attach ID [--name FILE] [--to DIR]
 D is YYYY-MM-DD (local). Default mailbox INBOX, newest first, limit 10.";
 
 pub struct Paths {
@@ -47,8 +48,12 @@ pub fn run(cmd: &str, args: &[String], p: &Paths) -> (i32, String, String) {
     };
     match r {
         Ok(out) => (0, out, String::new()),
-        Err(e) => (if e.starts_with("usage") || e.contains("takes") || e.starts_with("bad ") { 2 } else { 1 }, String::new(), format!("amail: {e}\n")),
+        Err(e) => (code_of(&e), String::new(), format!("amail: {e}\n")),
     }
+}
+
+fn code_of(e: &str) -> i32 {
+    if e.starts_with("usage") || e.contains("takes") || e.starts_with("bad ") { 2 } else { 1 }
 }
 
 // ---------- query ----------
@@ -196,17 +201,20 @@ fn one_line(s: &str) -> String {
 
 // ---------- read ----------
 
+fn mailbox_url(db: &Connection, id: i64) -> Result<String, String> {
+    db.query_row(
+        "SELECT mb.url FROM messages m JOIN mailboxes mb ON mb.ROWID = m.mailbox WHERE m.ROWID = ? AND m.deleted = 0",
+        [id],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(|e| e.to_string())?
+    .ok_or(format!("email {id} not found"))
+}
+
 fn read(p: &Paths, id: i64) -> Result<String, String> {
     let db = open(p)?;
-    let url: Option<String> = db
-        .query_row(
-            "SELECT mb.url FROM messages m JOIN mailboxes mb ON mb.ROWID = m.mailbox WHERE m.ROWID = ? AND m.deleted = 0",
-            [id],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(|e| e.to_string())?;
-    let url = url.ok_or(format!("email {id} not found"))?;
+    let url = mailbox_url(&db, id)?;
     let path = find_emlx(p, &url, id).ok_or(format!("email {id} not found on disk; open it once in Mail"))?;
     let raw = fs::read(&path).map_err(|e| format!("cannot read message file: {e}"))?;
     let (subject, from, to, cc, date, body) = parse_emlx(&raw)?;
@@ -289,16 +297,114 @@ pub fn html_to_text(h: &str) -> String {
     t.trim().to_string()
 }
 
+// ---------- attach ----------
+
+/// attach ID [--name FILE]: copy the message's attachment files into `dest`.
+/// out = the saved file names, one per line (bare names inside `dest`); err = notes on skipped ones.
+pub fn attach(p: &Paths, args: &[String], dest: &Path) -> (i32, String, String) {
+    match attach_files(p, args, dest) {
+        Ok((out, err)) => (0, out, err),
+        Err(e) => (code_of(&e), String::new(), format!("amail: {e}\n")),
+    }
+}
+
+fn attach_files(p: &Paths, args: &[String], dest: &Path) -> Result<(String, String), String> {
+    let (id, name) = match args {
+        [id] => (id, None),
+        [id, f, n] if f == "--name" => (id, Some(n.as_str())),
+        _ => return Err("attach takes ID [--name FILE]".into()),
+    };
+    let id: i64 = id.parse().map_err(|_| format!("bad id: {id}"))?;
+    let db = open(p)?;
+    let url = mailbox_url(&db, id)?;
+    let text = |v: Value| match v {
+        Value::Text(s) => s,
+        Value::Integer(i) => i.to_string(),
+        _ => String::new(),
+    };
+    let mut st = db.prepare("SELECT attachment_id, name FROM attachments WHERE message = ? ORDER BY ROWID").map_err(|e| e.to_string())?;
+    let all: Vec<(String, String)> = st
+        .query_map([id], |r| Ok((text(r.get(0)?), text(r.get(1)?))))
+        .and_then(|r| r.collect::<Result<Vec<_>, _>>())
+        .map_err(|e| e.to_string())?;
+    if all.is_empty() {
+        return Err(format!("email {id} has no attachments"));
+    }
+    let want: Vec<&(String, String)> = all.iter().filter(|(_, n)| name.is_none_or(|w| w == n)).collect();
+    if want.is_empty() {
+        let have: Vec<&str> = all.iter().map(|(_, n)| n.as_str()).collect();
+        return Err(format!("attachment {:?} not found; available: {}", name.unwrap_or(""), have.join(", ")));
+    }
+    let dir = data_dir(p, &url)
+        .and_then(|d| shard_dirs(&d, 0).into_iter().map(|s| s.join("Attachments").join(id.to_string())).find(|a| a.is_dir()))
+        .ok_or(format!("attachment files for email {id} not on disk; open it once in Mail"))?;
+    fs::create_dir_all(dest).map_err(|e| format!("cannot create {}: {e}", dest.display()))?;
+    let (mut saved, mut skipped) = (Vec::new(), String::new());
+    for (aid, n) in want {
+        // attachment_id comes from the database; it must name one directory under Attachments/<id>.
+        let src = (!aid.is_empty() && aid != "." && aid != ".." && !aid.contains('/')).then(|| first_file(&dir.join(aid))).flatten();
+        let Some(src) = src else {
+            skipped += &format!("amail: skipped {} (not on disk)\n", one_line(n));
+            continue;
+        };
+        let fname = src.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+        let (to, _) = copy_new(&src, dest, &format!("{id}_{fname}")).map_err(|e| format!("cannot save {fname}: {e}"))?;
+        saved.push(to.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default());
+    }
+    if saved.is_empty() {
+        return Err(format!("no attachment files on disk for email {id}; open it once in Mail"));
+    }
+    Ok((saved.join("\n"), skipped))
+}
+
+/// First regular file (not a symlink, not hidden) in `d`, by name.
+fn first_file(d: &Path) -> Option<PathBuf> {
+    let mut v: Vec<PathBuf> = fs::read_dir(d)
+        .ok()?
+        .flatten()
+        .filter(|e| !e.file_name().to_string_lossy().starts_with('.') && e.path().symlink_metadata().is_ok_and(|m| m.is_file()))
+        .map(|e| e.path())
+        .collect();
+    v.sort();
+    v.into_iter().next()
+}
+
+/// Copy `src` into `dir` as `name`, or `stem_N.ext` when taken. Mode 0600. Never overwrites and
+/// never follows a symlink, at either end.
+pub fn copy_new(src: &Path, dir: &Path, name: &str) -> std::io::Result<(PathBuf, u64)> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut from = fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(src)?;
+    if !from.metadata()?.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 => name.split_at(i),
+        _ => (name, ""),
+    };
+    let mut n = 0u32;
+    loop {
+        let to = if n == 0 { dir.join(name) } else { dir.join(format!("{stem}_{n}{ext}")) };
+        match fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&to) {
+            Ok(mut f) => return Ok((to, std::io::copy(&mut from, &mut f)?)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 // ---------- on-disk locations ----------
 
-fn find_emlx(p: &Paths, url: &str, id: i64) -> Option<PathBuf> {
+fn data_dir(p: &Paths, url: &str) -> Option<PathBuf> {
     let (acct, segs) = split_url(url)?;
     let mut d = p.mail_dir.join(acct);
     for s in segs {
         d.push(format!("{}.mbox", pct_decode(&s)));
     }
-    let data = d.join(internal_uuid(&p.mail_dir)?).join("Data");
-    shard_dirs(&data, 0).into_iter().find_map(|s| {
+    Some(d.join(internal_uuid(&p.mail_dir)?).join("Data"))
+}
+
+fn find_emlx(p: &Paths, url: &str, id: i64) -> Option<PathBuf> {
+    shard_dirs(&data_dir(p, url)?, 0).into_iter().find_map(|s| {
         [format!("{id}.emlx"), format!("{id}.partial.emlx")].iter().map(|n| s.join("Messages").join(n)).find(|f| f.is_file())
     })
 }
@@ -565,6 +671,52 @@ mod tests {
         assert_eq!((code, err.contains("not found on disk")), (1, true));
         assert!(run("read", &["4".into()], &p).2.contains("not found")); // deleted row
         assert!(run("read", &["99".into()], &p).2.contains("not found"));
+    }
+
+    #[test]
+    fn attach_copies_files_names_them_by_id_and_never_overwrites() {
+        let (_d, p) = fixture();
+        let dir = p.mail_dir.join(ACCT_I).join("INBOX.mbox").join(STORE).join("Data/1/2/Attachments/2");
+        fs::create_dir_all(dir.join("a1")).unwrap();
+        fs::write(dir.join("a1/plan.pdf"), b"pdf-bytes").unwrap();
+        fs::write(dir.join("a1/.hidden"), b"no").unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let a = |x: &[&str]| x.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let (code, saved, err) = attach(&p, &a(&["2"]), out.path());
+        assert_eq!((code, saved.as_str(), err.as_str()), (0, "2_plan.pdf", ""));
+        assert_eq!(fs::read(out.path().join("2_plan.pdf")).unwrap(), b"pdf-bytes");
+        assert_eq!(attach(&p, &a(&["2", "--name", "plan.pdf"]), out.path()).1, "2_plan_1.pdf");
+
+        let (code, _, err) = attach(&p, &a(&["2", "--name", "nope.pdf"]), out.path());
+        assert_eq!(code, 1);
+        assert!(err.contains("not found; available: plan.pdf"), "{err}");
+        assert!(attach(&p, &a(&["5"]), out.path()).2.contains("has no attachments"));
+        assert!(attach(&p, &a(&["99"]), out.path()).2.contains("email 99 not found"));
+        for bad in [&[][..], &["x"], &["2", "--name"], &["2", "extra"]] {
+            assert_eq!(attach(&p, &a(bad), out.path()).0, 2, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn attach_skips_missing_unsafe_and_symlinked_files() {
+        let (_d, p) = fixture();
+        let db = Connection::open(&p.index_db).unwrap();
+        db.execute_batch("INSERT INTO attachments VALUES (2, 2, 'a2', 'gone.pdf'), (3, 2, '../a1', 'esc.pdf'), (4, 2, 'a4', 'link.pdf');").unwrap();
+        let dir = p.mail_dir.join(ACCT_I).join("INBOX.mbox").join(STORE).join("Data/1/2/Attachments/2");
+        let out = tempfile::tempdir().unwrap();
+        let a = |x: &[&str]| x.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // nothing on disk at all
+        assert!(attach(&p, &a(&["2"]), out.path()).2.contains("not on disk"));
+        fs::create_dir_all(dir.join("a1")).unwrap();
+        fs::write(dir.join("a1/plan.pdf"), b"ok").unwrap();
+        fs::create_dir_all(dir.join("a4")).unwrap();
+        std::os::unix::fs::symlink("/etc/hosts", dir.join("a4/link.pdf")).unwrap();
+        let (code, saved, err) = attach(&p, &a(&["2"]), out.path());
+        assert_eq!((code, saved.as_str()), (0, "2_plan.pdf"));
+        for n in ["gone.pdf", "esc.pdf", "link.pdf"] {
+            assert!(err.contains(&format!("skipped {n}")), "{err}");
+        }
+        assert_eq!(fs::read_dir(out.path()).unwrap().count(), 1);
     }
 
     #[test]

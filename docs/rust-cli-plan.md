@@ -1,6 +1,6 @@
 # Plan: replace the MCP server with a Rust CLI and a skill
 
-Plan 2026-10-04. Built 2026-10-17: `search` (no `--body`), `list`, `read`. Not built: `attach`, `index`, FTS.
+Plan 2026-10-04. Built 2026-10-17: `search` (no `--body`), `list`, `read`. Built 2026-10-21: `attach`. Not built: `index`, FTS.
 ## Why
 
 - Each session spawns its own Node server (RAM). A CLI costs nothing idle. A slow Mail froze the server (fixed in c5d0bde).

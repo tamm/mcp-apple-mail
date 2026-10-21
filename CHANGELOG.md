@@ -4,6 +4,8 @@
 
 - `search_emails` now runs `cli/target/amail search` when that binary exists. Terminals no longer hold Full Disk Access to Mail's folder, so the direct `sqlite3` read failed on every query ("authorization denied"). Output is amail's line format (`... | #ID`). The sqlite path remains the fallback when no binary is built. `get_email`, `search_body` and the other tools are unchanged.
 - Exported `handleSearchEmails` for tests.
+- Added `amail attach ID [--name FILE] [--to DIR]`. `download_attachment` read the Envelope Index and `Attachments/` directly, so it failed the same way. The app copies the files into its 0700 run dir (names `ID_file`, no overwrite, no symlinks); the shell role then copies them to `--to` (default `<tmp>/mail-attachments`). `download_attachment` runs it when the binary exists.
+- Live only after Tamm installs the new app (same signer keeps Full Disk Access): `ditto cli/target/Amail.app ~/Applications/Amail.app`. The old app rejects `attach`.
 
 ## Unreleased (2026-10-17)
 

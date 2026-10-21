@@ -2,8 +2,9 @@
 //!
 //! Shell role: launch Amail.app through LaunchServices and relay its answer. The app, not Terminal,
 //! is then the process macOS checks for Full Disk Access.
-//! Bundle role (running from inside Amail.app): read in-process. Allowlist: search, list, read.
-//! The app never sends, deletes, moves or writes mail, and never runs another program.
+//! Bundle role (running from inside Amail.app): read in-process. Allowlist: search, list, read, attach.
+//! The app never sends, deletes, moves or writes mail, and never runs another program. `attach` copies
+//! files only into the run dir; the shell role then copies them to the caller's --to directory.
 mod mail;
 
 use mail::{Paths, USAGE};
@@ -14,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-const ALLOWED: [&str; 3] = ["search", "list", "read"];
+const ALLOWED: [&str; 4] = ["search", "list", "read", "attach"];
 const APP_WAIT: Duration = Duration::from_secs(30);
 
 fn main() {
@@ -51,6 +52,7 @@ fn bundle(home: &Path, a: &[String]) -> i32 {
 fn serve(state: &Path, paths: &Paths, a: &[String]) -> Result<(), String> {
     let dir = check_run_dir(state, a.first().ok_or("no run dir")?)?;
     let (code, out, err) = match a.get(1).map(String::as_str) {
+        Some("attach") => mail::attach(paths, &a[2..], &dir.join("files")),
         Some(c) if ALLOWED.contains(&c) => mail::run(c, &a[2..], paths),
         c => (2, String::new(), format!("amail: command not allowed: {}\n", c.unwrap_or(""))),
     };
@@ -88,13 +90,65 @@ fn shell(home: &Path, a: &[String]) -> i32 {
         eprintln!("{USAGE}");
         return 2;
     }
+    let mut a = a.to_vec();
+    let to = if a[0] == "attach" {
+        match take_to(&mut a) {
+            Ok(d) => Some(d),
+            Err(e) => return fail(&e),
+        }
+    } else {
+        None
+    };
     if std::env::var_os("AMAIL_DIRECT").is_none() {
         if let Some(app) = find_app(home) {
-            return via_app(&state_dir(home), &app, a);
+            return via_app(&state_dir(home), &app, &a, to.as_deref());
         }
     }
-    let (code, out, err) = mail::run(&a[0], &a[1..], &Paths::from_env(home));
-    emit(out.as_bytes(), err.as_bytes());
+    match to {
+        Some(to) => {
+            let (code, out, err) = mail::attach(&Paths::from_env(home), &a[1..], &to);
+            if code == 0 { deliver(out.as_bytes(), err.as_bytes(), None, &to) } else { emit(out.as_bytes(), err.as_bytes()); code }
+        }
+        None => {
+            let (code, out, err) = mail::run(&a[0], &a[1..], &Paths::from_env(home));
+            emit(out.as_bytes(), err.as_bytes());
+            code
+        }
+    }
+}
+
+/// Removes `--to DIR` from an attach command line. Default: <tmp>/mail-attachments.
+fn take_to(a: &mut Vec<String>) -> Result<PathBuf, String> {
+    match a.iter().position(|x| x == "--to") {
+        Some(i) if i + 1 < a.len() => {
+            let d = a.remove(i + 1);
+            a.remove(i);
+            Ok(PathBuf::from(d))
+        }
+        Some(_) => Err("bad flag: --to needs a value".into()),
+        None => Ok(std::env::temp_dir().join("mail-attachments")),
+    }
+}
+
+/// Print the app's notes, then each saved file. `from` is where the app left the files (its run dir);
+/// None means they are already in `to`. Names come from the app's answer, so each must be a bare name.
+fn deliver(out: &[u8], err: &[u8], from: Option<&Path>, to: &Path) -> i32 {
+    let _ = std::io::stderr().write_all(err);
+    let mut code = 0;
+    for n in String::from_utf8_lossy(out).lines() {
+        if Path::new(n).file_name().is_none_or(|f| f != n) {
+            code = fail(&format!("bad file name in answer: {n}"));
+            continue;
+        }
+        let saved = match from {
+            Some(f) => mail::copy_new(&f.join(n), to, n),
+            None => fs::metadata(to.join(n)).map(|m| (to.join(n), m.len())),
+        };
+        match saved {
+            Ok((p, len)) => println!("Saved: {} ({len} bytes)", p.display()),
+            Err(e) => code = fail(&format!("cannot save {n}: {e}")),
+        }
+    }
     code
 }
 
@@ -110,12 +164,22 @@ fn emit(out: &[u8], err: &[u8]) {
     let _ = std::io::stdout().flush();
 }
 
-fn via_app(state: &Path, app: &Path, a: &[String]) -> i32 {
+fn via_app(state: &Path, app: &Path, a: &[String], to: Option<&Path>) -> i32 {
     let dir = match new_run_dir(state) {
         Ok(d) => d,
         Err(e) => return fail(&e),
     };
-    let code = ask_app(&dir, app, a);
+    let (code, out, err) = ask_app(&dir, app, a);
+    let code = match to {
+        Some(to) if code == 0 => match fs::create_dir_all(to) {
+            Ok(()) => deliver(&out, &err, Some(&dir.join("files")), to),
+            Err(e) => fail(&format!("cannot create {}: {e}", to.display())),
+        },
+        _ => {
+            emit(&out, &err);
+            code
+        }
+    };
     let _ = fs::remove_dir_all(&dir);
     code
 }
@@ -131,7 +195,8 @@ fn new_run_dir(state: &Path) -> Result<PathBuf, String> {
     check_run_dir(state, d.to_str().ok_or("run dir is not UTF-8")?)
 }
 
-fn ask_app(dir: &Path, app: &Path, a: &[String]) -> i32 {
+/// (exit code, stdout, stderr) as the app wrote them.
+fn ask_app(dir: &Path, app: &Path, a: &[String]) -> (i32, Vec<u8>, Vec<u8>) {
     let mut child = match Command::new("/usr/bin/open")
         .args(["-W", "-n", "-a"])
         .arg(app)
@@ -144,7 +209,7 @@ fn ask_app(dir: &Path, app: &Path, a: &[String]) -> i32 {
         .spawn()
     {
         Ok(c) => c,
-        Err(e) => return fail(&format!("cannot run open: {e}")),
+        Err(e) => return (fail(&format!("cannot run open: {e}")), vec![], vec![]),
     };
     let start = Instant::now();
     let code = loop {
@@ -154,12 +219,11 @@ fn ask_app(dir: &Path, app: &Path, a: &[String]) -> i32 {
         }
         if start.elapsed() > APP_WAIT || matches!(child.try_wait(), Ok(Some(_)) if !dir.join("code").exists()) {
             let _ = child.kill();
-            return fail(&format!("{} gave no answer (not signed, blocked, or crashed)", app.display()));
+            return (fail(&format!("{} gave no answer (not signed, blocked, or crashed)", app.display())), vec![], vec![]);
         }
         std::thread::sleep(Duration::from_millis(10));
     };
-    emit(&fs::read(dir.join("out")).unwrap_or_default(), &fs::read(dir.join("err")).unwrap_or_default());
-    code
+    (code, fs::read(dir.join("out")).unwrap_or_default(), fs::read(dir.join("err")).unwrap_or_default())
 }
 
 #[cfg(test)]
@@ -244,6 +308,28 @@ mod tests {
         symlink("/nonexistent/target", e.dir.join("out")).unwrap();
         assert!(serve(&e.state, &e.paths, &args(&e, &["list"])).is_err());
         assert!(!Path::new("/nonexistent/target").exists());
+    }
+
+    #[test]
+    fn take_to_strips_the_flag_and_deliver_never_overwrites() {
+        let mut a: Vec<String> = ["attach", "5", "--to", "/x/y", "--name", "f"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(take_to(&mut a).unwrap(), PathBuf::from("/x/y"));
+        assert_eq!(a, ["attach", "5", "--name", "f"]);
+        assert!(take_to(&mut vec!["attach".into(), "--to".into()]).is_err());
+        assert!(take_to(&mut vec!["attach".into(), "5".into()]).unwrap().ends_with("mail-attachments"));
+
+        let t = tempfile::tempdir().unwrap();
+        let (from, to) = (t.path().join("from"), t.path().join("to"));
+        fs::create_dir_all(&from).unwrap();
+        fs::create_dir_all(&to).unwrap();
+        fs::write(from.join("5_a.pdf"), b"one").unwrap();
+        fs::write(to.join("5_a.pdf"), b"keep").unwrap();
+        assert_eq!(deliver(b"5_a.pdf", b"", Some(&from), &to), 0);
+        assert_eq!(fs::read(to.join("5_a.pdf")).unwrap(), b"keep");
+        assert_eq!(fs::read(to.join("5_a_1.pdf")).unwrap(), b"one");
+        // a name that climbs out of the directory is refused
+        assert_eq!(deliver(b"../from/5_a.pdf", b"", Some(&from), &to), 1);
+        assert!(!to.join("5_a_2.pdf").exists());
     }
 
     #[test]

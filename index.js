@@ -987,6 +987,15 @@ function ftsStatusLine(stats) {
 
 const AMAIL = join(import.meta.dirname, "cli/target/amail");
 
+function runAmail(a, empty) {
+  try {
+    const out = execFileSync(AMAIL, a, { encoding: "utf-8", maxBuffer: 10 * 1024 * 1024, timeout: 30000 }).trim();
+    return ok(out || empty);
+  } catch (e) {
+    return err(`amail failed: ${(e.stderr || e.message || "").slice(0, 200)}`);
+  }
+}
+
 function searchViaAmail(args, mailbox, limit) {
   const a = ["search", args?.query || "", "--mailbox", mailbox, "--limit", String(limit)];
   if (args?.after) a.push("--since", args.after);
@@ -997,12 +1006,7 @@ function searchViaAmail(args, mailbox, limit) {
     const uuid = Object.entries(getAccountNames()).find(([, name]) => name === args.account)?.[0];
     if (uuid) a.push("--account", uuid);
   }
-  try {
-    const out = execFileSync(AMAIL, a, { encoding: "utf-8", maxBuffer: 10 * 1024 * 1024, timeout: 30000 }).trim();
-    return ok(out || (args?.query ? `No emails matching "${args.query}".` : "No emails found."));
-  } catch (e) {
-    return err(`amail failed: ${(e.stderr || e.message || "").slice(0, 200)}`);
-  }
+  return runAmail(a, args?.query ? `No emails matching "${args.query}".` : "No emails found.");
 }
 
 function handleSearchEmails(args) {
@@ -1635,6 +1639,13 @@ function handleDownloadAttachment(args) {
 
   const attachmentName = args?.attachment_name || null;
   const saveDir = args?.destination || "/tmp/mail-attachments";
+
+  // Same Full Disk Access reason as search_emails: Amail.app reads the files, then copies them to saveDir.
+  if (existsSync(AMAIL)) {
+    const a = ["attach", String(Number(emailId)), "--to", saveDir];
+    if (attachmentName) a.push("--name", attachmentName);
+    return runAmail(a, "No attachments saved.");
+  }
 
   const attachments = getAttachmentInfo(emailId);
   if (!attachments.length) return err(`Email ${emailId} has no attachments.`);
