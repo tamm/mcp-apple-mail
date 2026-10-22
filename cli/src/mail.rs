@@ -9,6 +9,7 @@ pub const USAGE: &str = "usage:
   amail search TEXT [same flags]
   amail read ID
   amail attach ID [--name FILE] [--to DIR]
+  amail mailboxes [--counts]
 D is YYYY-MM-DD (local). Default mailbox INBOX, newest first, limit 10.";
 
 pub struct Paths {
@@ -44,6 +45,7 @@ pub fn run(cmd: &str, args: &[String], p: &Paths) -> (i32, String, String) {
             [id] => id.parse::<i64>().map_err(|_| format!("bad id: {id}")).and_then(|id| read(p, id)),
             _ => Err("read takes one ID".into()),
         },
+        "mailboxes" => mailboxes(p, args),
         _ => Err(format!("bad command: {cmd}")),
     };
     match r {
@@ -295,6 +297,45 @@ pub fn html_to_text(h: &str) -> String {
         t = t.replace("\n\n\n", "\n\n");
     }
     t.trim().to_string()
+}
+
+// ---------- mailboxes ----------
+
+/// One line per mailbox: ACCOUNT-UUID/Mailbox, with "(N unread)" when --counts is given.
+fn mailboxes(p: &Paths, args: &[String]) -> Result<String, String> {
+    let counts = match args {
+        [] => false,
+        [f] if f == "--counts" => true,
+        _ => return Err("mailboxes takes [--counts]".into()),
+    };
+    let db = open(p)?;
+    let mut unread = std::collections::HashMap::new();
+    if counts {
+        let mut st = db
+            .prepare(
+                "SELECT mb_id, COUNT(*) FROM (
+                   SELECT l.mailbox_id AS mb_id FROM labels l JOIN messages m ON m.ROWID = l.message_id WHERE m.read = 0 AND m.deleted = 0
+                   UNION ALL SELECT m.mailbox FROM messages m WHERE m.read = 0 AND m.deleted = 0) GROUP BY mb_id",
+            )
+            .map_err(|e| e.to_string())?;
+        for r in st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))).map_err(|e| e.to_string())? {
+            let (id, n) = r.map_err(|e| e.to_string())?;
+            unread.insert(id, n);
+        }
+    }
+    let mut st = db.prepare("SELECT ROWID, url FROM mailboxes ORDER BY url").map_err(|e| e.to_string())?;
+    let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?))).map_err(|e| e.to_string())?;
+    let mut o = String::new();
+    for r in rows {
+        let (id, url) = r.map_err(|e| e.to_string())?;
+        let url = url.unwrap_or_default();
+        o += &format!("{}/{}", split_url(&url).map(|(a, _)| a).unwrap_or_else(|| "Local".into()), url_mailbox(&url));
+        if counts {
+            o += &format!(" ({} unread)", unread.get(&id).unwrap_or(&0));
+        }
+        o += "\n";
+    }
+    Ok(o)
 }
 
 // ---------- attach ----------
@@ -717,6 +758,17 @@ mod tests {
             assert!(err.contains(&format!("skipped {n}")), "{err}");
         }
         assert_eq!(fs::read_dir(out.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn mailboxes_lists_every_mailbox_with_unread_counts() {
+        let (_d, p) = fixture();
+        let l = lines(&p, "mailboxes", &[]);
+        assert_eq!(l, [format!("{ACCT_G}/All Mail"), format!("{ACCT_G}/INBOX"), format!("{ACCT_I}/Archive"), format!("{ACCT_I}/INBOX")]);
+        let l = lines(&p, "mailboxes", &["--counts"]);
+        assert_eq!(l[1], format!("{ACCT_G}/INBOX (1 unread)")); // Gmail INBOX is a label
+        assert_eq!(l[3], format!("{ACCT_I}/INBOX (3 unread)")); // msg 4 is deleted, 2 is read
+        assert_eq!(run("mailboxes", &["x".into()], &p).0, 2);
     }
 
     #[test]

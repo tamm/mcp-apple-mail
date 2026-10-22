@@ -447,6 +447,13 @@ function err(text) {
 // --- list_mailboxes ---
 
 function handleListMailboxes(args) {
+  if (existsSync(AMAIL)) {
+    const r = runAmail(["mailboxes", ...(args?.include_counts ? ["--counts"] : [])], "No mailboxes found.");
+    if (r.isError) return r;
+    const names = getAccountNames();
+    r.content[0].text = r.content[0].text.replace(/^([A-F0-9-]+)\//gim, (_, u) => `${names[u] || u}/`);
+    return r;
+  }
   const rows = parseSqlite(`SELECT ROWID, url FROM mailboxes ORDER BY url`);
   if (!rows || rows.length === 0) return ok("No mailboxes found.");
 
