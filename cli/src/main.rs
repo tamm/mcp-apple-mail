@@ -2,7 +2,7 @@
 //!
 //! Shell role: launch Amail.app through LaunchServices and relay its answer. The app, not Terminal,
 //! is then the process macOS checks for Full Disk Access.
-//! Bundle role (running from inside Amail.app): read in-process. Allowlist: search, list, read, attach, mailboxes.
+//! Bundle role (running from inside Amail.app): read in-process. Allowlist: search, list, read, attach, mailboxes, ids, meta, bodies, locate.
 //! The app never sends, deletes, moves or writes mail, and never runs another program. `attach` copies
 //! files only into the run dir; the shell role then copies them to the caller's --to directory.
 mod mail;
@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-const ALLOWED: [&str; 5] = ["search", "list", "read", "attach", "mailboxes"];
+const ALLOWED: [&str; 9] = ["search", "list", "read", "attach", "mailboxes", "ids", "meta", "bodies", "locate"];
 const APP_WAIT: Duration = Duration::from_secs(30);
 
 fn main() {

@@ -10,6 +10,10 @@ pub const USAGE: &str = "usage:
   amail read ID
   amail attach ID [--name FILE] [--to DIR]
   amail mailboxes [--counts]
+  amail ids [--count]
+  amail meta ID...
+  amail bodies ID...
+  amail locate ID
 D is YYYY-MM-DD (local). Default mailbox INBOX, newest first, limit 10.";
 
 pub struct Paths {
@@ -46,6 +50,10 @@ pub fn run(cmd: &str, args: &[String], p: &Paths) -> (i32, String, String) {
             _ => Err("read takes one ID".into()),
         },
         "mailboxes" => mailboxes(p, args),
+        "ids" => ids(p, args),
+        "meta" => id_args(args).and_then(|i| meta(p, &i)),
+        "bodies" => id_args(args).and_then(|i| bodies(p, &i)),
+        "locate" => id_args(args).and_then(|i| if let [id] = i[..] { locate(p, id) } else { Err("locate takes one ID".into()) }),
         _ => Err(format!("bad command: {cmd}")),
     };
     match r {
@@ -220,6 +228,9 @@ fn read(p: &Paths, id: i64) -> Result<String, String> {
     let path = find_emlx(p, &url, id).ok_or(format!("email {id} not found on disk; open it once in Mail"))?;
     let raw = fs::read(&path).map_err(|e| format!("cannot read message file: {e}"))?;
     let (subject, from, to, cc, date, body) = parse_emlx(&raw)?;
+    let (read, flagged): (bool, bool) = db
+        .query_row("SELECT read, flagged FROM messages WHERE ROWID = ?", [id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(|e| e.to_string())?;
     let mut st = db.prepare("SELECT name FROM attachments WHERE message = ?").map_err(|e| e.to_string())?;
     let att: Vec<String> = st
         .query_map([id], |r| r.get::<_, Option<String>>(0))
@@ -232,7 +243,7 @@ fn read(p: &Paths, id: i64) -> Result<String, String> {
     if !cc.is_empty() {
         o += &format!("Cc: {cc}\n");
     }
-    o += &format!("Date: {date}\n");
+    o += &format!("Date: {date}\nRead: {read} | Flagged: {flagged}\n");
     if !att.is_empty() {
         o += &format!("Attachments ({}):\n", att.len());
         for n in att {
@@ -240,6 +251,73 @@ fn read(p: &Paths, id: i64) -> Result<String, String> {
         }
     }
     Ok(format!("{o}\n{}\n", body.trim()))
+}
+
+fn id_args(args: &[String]) -> Result<Vec<i64>, String> {
+    if args.is_empty() {
+        return Err("command takes at least one ID".into());
+    }
+    args.iter().map(|a| a.parse().map_err(|_| format!("bad id: {a}"))).collect()
+}
+
+/// Every live message id, newest first. `--count` prints only how many.
+fn ids(p: &Paths, args: &[String]) -> Result<String, String> {
+    let count = match args {
+        [] => false,
+        [f] if f == "--count" => true,
+        _ => return Err("ids takes only --count".into()),
+    };
+    let db = open(p)?;
+    let mut st = db.prepare("SELECT ROWID FROM messages WHERE deleted = 0 ORDER BY date_received DESC").map_err(|e| e.to_string())?;
+    let all = st.query_map([], |r| r.get::<_, i64>(0)).and_then(|r| r.collect::<Result<Vec<_>, _>>()).map_err(|e| e.to_string())?;
+    Ok(if count { format!("{}\n", all.len()) } else { all.iter().map(|i| format!("{i}\n")).collect() })
+}
+
+/// `ID<TAB>date_received` per live message. Unknown ids are skipped.
+fn meta(p: &Paths, ids: &[i64]) -> Result<String, String> {
+    let db = open(p)?;
+    let mut st = db.prepare("SELECT date_received FROM messages WHERE ROWID = ? AND deleted = 0").map_err(|e| e.to_string())?;
+    let mut o = String::new();
+    for &id in ids {
+        if let Some(ts) = st.query_row([id], |r| r.get::<_, Option<f64>>(0)).optional().map_err(|e| e.to_string())? {
+            o += &format!("{id}\t{}\n", ts.unwrap_or(0.0) as i64);
+        }
+    }
+    Ok(o)
+}
+
+/// NUL-terminated fields, four per message: id, subject, from, body. A message whose file is
+/// missing or unparsable gets empty fields, so the caller can mark it done instead of retrying.
+fn bodies(p: &Paths, ids: &[i64]) -> Result<String, String> {
+    let db = open(p)?;
+    let mut o = String::new();
+    for &id in ids {
+        let (subject, from, body) = mailbox_url(&db, id)
+            .ok()
+            .and_then(|u| find_emlx(p, &u, id))
+            .and_then(|f| fs::read(f).ok())
+            .and_then(|raw| parse_emlx(&raw).ok())
+            .map(|(s, f, _, _, _, b)| (s, f, b))
+            .unwrap_or_default();
+        for field in [id.to_string(), subject, from, body] {
+            o += &field.replace('\0', "");
+            o.push('\0');
+        }
+    }
+    Ok(o)
+}
+
+/// Mailbox URLs a message sits in: its labels (Gmail INBOX etc.), then its own mailbox.
+fn locate(p: &Paths, id: i64) -> Result<String, String> {
+    let db = open(p)?;
+    let mut st = db
+        .prepare(
+            "SELECT mb.url FROM labels l JOIN mailboxes mb ON mb.ROWID = l.mailbox_id WHERE l.message_id = ?1
+             UNION ALL SELECT mb.url FROM messages m JOIN mailboxes mb ON mb.ROWID = m.mailbox WHERE m.ROWID = ?1",
+        )
+        .map_err(|e| e.to_string())?;
+    let urls = st.query_map([id], |r| r.get::<_, String>(0)).and_then(|r| r.collect::<Result<Vec<_>, _>>()).map_err(|e| e.to_string())?;
+    Ok(urls.iter().map(|u| format!("{u}\n")).collect())
 }
 
 fn parse_emlx(raw: &[u8]) -> Result<(String, String, String, String, String, String), String> {
@@ -701,7 +779,7 @@ mod tests {
         put(&p, "1/2", "2.emlx", "Subject: =?UTF-8?B?Q2Fmw6k=?=\r\nFrom: Ann <ann@example.test>\r\nTo: me@example.test\r\nDate: Mon, 20 Nov 2025 10:00:00 +1030\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nCaf=C3=A9 body\r\n");
         let (code, out, err) = run("read", &["2".into()], &p);
         assert_eq!(code, 0, "{err}");
-        assert!(out.starts_with("Subject: Café\nFrom: Ann <ann@example.test>\nTo: me@example.test\nDate: Mon, 20 Nov 2025 10:00:00 +1030\nAttachments (1):\n  - plan.pdf\n\nCafé body\n"), "{out}");
+        assert!(out.starts_with("Subject: Café\nFrom: Ann <ann@example.test>\nTo: me@example.test\nDate: Mon, 20 Nov 2025 10:00:00 +1030\nRead: true | Flagged: false\nAttachments (1):\n  - plan.pdf\n\nCafé body\n"), "{out}");
 
         put(&p, "0", "3.partial.emlx", "Subject: H\r\nFrom: a@example.test\r\nContent-Type: multipart/alternative; boundary=\"b1\"\r\n\r\n--b1\r\nContent-Type: text/html\r\n\r\n<style>x{}</style><p>Hello &amp; <b>bye</b></p><div>two</div>\r\n--b1--\r\n");
         let (code, out, _) = run("read", &["3".into()], &p);
@@ -769,6 +847,22 @@ mod tests {
         assert_eq!(l[1], format!("{ACCT_G}/INBOX (1 unread)")); // Gmail INBOX is a label
         assert_eq!(l[3], format!("{ACCT_I}/INBOX (3 unread)")); // msg 4 is deleted, 2 is read
         assert_eq!(run("mailboxes", &["x".into()], &p).0, 2);
+    }
+
+    #[test]
+    fn ids_meta_bodies_locate_read_only_live_messages() {
+        let (_d, p) = fixture();
+        put(&p, "1/2", "2.emlx", "Subject: Two\r\nFrom: Ann <ann@example.test>\r\nContent-Type: text/plain\r\n\r\nbody\0two\r\n");
+        assert_eq!(lines(&p, "ids", &[]), ["3", "7", "6", "5", "2", "1"]); // newest first, deleted 4 gone
+        assert_eq!(lines(&p, "ids", &["--count"]), ["6"]);
+        assert_eq!(run("ids", &["x".into()], &p).0, 2);
+        assert_eq!(lines(&p, "meta", &["2", "4", "99"]), [format!("2\t{}", t("2025-11-20"))]);
+        let (code, out, _) = run("bodies", &["2".into(), "7".into()], &p);
+        let f: Vec<&str> = out.split('\0').collect();
+        assert_eq!((code, &f[..4], &f[4..]), (0, &["2", "Two", "Ann <ann@example.test>", "bodytwo\r\n"][..], &["7", "", "", "", ""][..])); // 7 has no file
+        assert_eq!(lines(&p, "locate", &["1"]), [format!("imap://{ACCT_G}/INBOX"), format!("imap://{ACCT_G}/%5BGmail%5D/All%20Mail")]);
+        assert_eq!(run("locate", &["1".into(), "2".into()], &p).0, 2);
+        assert_eq!(run("meta", &[], &p).0, 2);
     }
 
     #[test]

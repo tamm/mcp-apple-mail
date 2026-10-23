@@ -157,20 +157,22 @@ function findMessageLocation(emailId) {
   // Try SQLite first (~1ms vs ~2.8s for JXA scan)
   try {
     const id = Number(emailId);
-    // Check labels table first (Gmail virtual folders like INBOX)
-    const labelRows = parseSqlite(`
-      SELECT mb.url FROM labels l
-      JOIN mailboxes mb ON mb.ROWID = l.mailbox_id
-      WHERE l.message_id = ${id}
-    `);
-    // Also check direct mailbox
-    const directRows = parseSqlite(`
-      SELECT mb.url FROM messages m
-      JOIN mailboxes mb ON mb.ROWID = m.mailbox
-      WHERE m.ROWID = ${id}
-    `);
-
-    const allUrls = [...labelRows, ...directRows].map(r => r.url);
+    // Labels first (Gmail virtual folders like INBOX), then the direct mailbox.
+    // Terminals lack Full Disk Access, so sqlite3 is denied; go through Amail.app when built.
+    const allUrls = existsSync(AMAIL)
+      ? amailText(["locate", String(id)]).split("\n").filter(Boolean)
+      : [
+          ...parseSqlite(`
+            SELECT mb.url FROM labels l
+            JOIN mailboxes mb ON mb.ROWID = l.mailbox_id
+            WHERE l.message_id = ${id}
+          `),
+          ...parseSqlite(`
+            SELECT mb.url FROM messages m
+            JOIN mailboxes mb ON mb.ROWID = m.mailbox
+            WHERE m.ROWID = ${id}
+          `),
+        ].map(r => r.url);
     // Prefer non-virtual mailbox (INBOX > All Mail)
     let best = null;
     let fallback = null;
@@ -925,7 +927,9 @@ function indexEmail(emailId, subject, sender, bodyText) {
 // Message ids not yet in the FTS index, newest first. The two databases are separate files,
 // so the diff is done here, not in SQL.
 function unindexedIds() {
-  const all = parseSqlite(`SELECT ROWID as id FROM messages ORDER BY date_received DESC`).map(r => r.id);
+  const all = existsSync(AMAIL)
+    ? amailText(["ids"]).split("\n").filter(Boolean).map(Number)
+    : parseSqlite(`SELECT ROWID as id FROM messages ORDER BY date_received DESC`).map(r => r.id);
   const done = new Set(parseFts(`SELECT id FROM indexed`).map(r => r.id));
   return all.filter(id => !done.has(id));
 }
@@ -939,13 +943,20 @@ function runIndexPass(limit = Infinity) {
     const ids = unindexedIds().slice(0, limit);
     for (let i = 0; i < ids.length; i += 200) {
       const rows = [];
-      for (const id of ids.slice(i, i + 200)) {
-        try {
-          const p = findEmlxPath(id);
-          // No file on disk (not downloaded yet): record as indexed with empty body so we stop retrying it.
-          const d = p ? parseEmlx(p) : { subject: "", from: "", body: "" };
-          rows.push({ id, subject: d.subject, sender: d.from, body: d.body });
-        } catch {}
+      const batch = ids.slice(i, i + 200);
+      if (existsSync(AMAIL)) {
+        // NUL-terminated fields, four per message (id, subject, from, body). Empty fields = no file on disk.
+        const f = amailText(["bodies", ...batch.map(String)]).split("\0");
+        for (let k = 0; k + 3 < f.length; k += 4) rows.push({ id: Number(f[k]), subject: f[k + 1], sender: f[k + 2], body: f[k + 3] });
+      } else {
+        for (const id of batch) {
+          try {
+            const p = findEmlxPath(id);
+            // No file on disk (not downloaded yet): record as indexed with empty body so we stop retrying it.
+            const d = p ? parseEmlx(p) : { subject: "", from: "", body: "" };
+            rows.push({ id, subject: d.subject, sender: d.from, body: d.body });
+          } catch {}
+        }
       }
       indexBatch(rows);
       n += rows.length;
@@ -976,8 +987,8 @@ function startBackfill() {
 function ftsIndexStats() {
   try {
     const indexed = parseFts(`SELECT COUNT(*) as n FROM indexed`);
-    const total = parseSqlite(`SELECT COUNT(*) as n FROM messages`);
-    const i = indexed[0]?.n || 0, t = total[0]?.n || 0;
+    const i = indexed[0]?.n || 0;
+    const t = existsSync(AMAIL) ? Number(amailText(["ids", "--count"])) || 0 : parseSqlite(`SELECT COUNT(*) as n FROM messages`)[0]?.n || 0;
     return { indexed: i, total: t, pending: Math.max(0, t - i) };
   } catch {
     return { indexed: 0, total: 0, pending: 0 };
@@ -994,10 +1005,14 @@ function ftsStatusLine(stats) {
 
 const AMAIL = join(import.meta.dirname, "cli/target/amail");
 
+// Raw output, throws on failure. Callers that split on NUL or tabs must not trim.
+function amailText(a) {
+  return execFileSync(AMAIL, a, { encoding: "utf-8", maxBuffer: 64 * 1024 * 1024, timeout: 60000 });
+}
+
 function runAmail(a, empty) {
   try {
-    const out = execFileSync(AMAIL, a, { encoding: "utf-8", maxBuffer: 10 * 1024 * 1024, timeout: 30000 }).trim();
-    return ok(out || empty);
+    return ok(amailText(a).trim() || empty);
   } catch (e) {
     return err(`amail failed: ${(e.stderr || e.message || "").slice(0, 200)}`);
   }
@@ -1145,7 +1160,6 @@ function handleGetEmail(args) {
   if (!emailId) return err("email_id is required.");
 
   // Terminals lack Full Disk Access, so sqlite3 is denied. Amail.app holds the grant; go through it.
-  // shortcut: no "Read: | Flagged:" line (amail read omits flags), add it to amail read if callers need it.
   if (existsSync(AMAIL)) {
     const r = runAmail(["read", String(Number(emailId))], "");
     if (r.isError) return r;
@@ -1290,7 +1304,9 @@ function formatBodyResults(results, query) {
   const ids = results.map(r => r.id).join(",");
   let dateMap = {};
   try {
-    const dates = parseSqlite(`SELECT ROWID as id, date_received FROM messages WHERE ROWID IN (${ids})`);
+    const dates = existsSync(AMAIL)
+      ? amailText(["meta", ...results.map(r => String(r.id))]).split("\n").filter(Boolean).map(l => { const [id, date_received] = l.split("\t"); return { id: Number(id), date_received: Number(date_received) }; })
+      : parseSqlite(`SELECT ROWID as id, date_received FROM messages WHERE ROWID IN (${ids})`);
     for (const d of dates) dateMap[d.id] = d.date_received;
   } catch {}
 
@@ -1725,8 +1741,11 @@ export {
   handleCompose,
   handleSearchEmails,
   handleIndexNow,
+  handleGetEmail,
+  handleSearchBody,
   ftsIndexStats,
   findEmlxPath,
+  findMessageLocation,
   findAttachmentDir,
   shardDirs,
   accountUuidFromUrl,

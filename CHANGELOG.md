@@ -3,8 +3,10 @@
 ## 2026-10-23
 
 - Added `amail mailboxes [--counts]`; `list_mailboxes` runs it when the binary exists (same Full Disk Access cause). Live after `ditto cli/target/Amail.app ~/Applications/Amail.app`; the installed app rejects `mailboxes` until then.
-- `get_email` runs `amail read` when the binary exists (same Full Disk Access cause; PA report). No `Read:/Flagged:` line on this path; `amail read` lacks flags. Needs the MCP server restarted.
-- Still direct (fails without Full Disk Access): `search_body`, `index_now`. `amail search` + `amail read` replace them for now.
+- `get_email` runs `amail read` when the binary exists (same Full Disk Access cause; PA report). `amail read` now prints `Read: x | Flagged: y`.
+- Added `amail ids [--count]`, `meta ID...`, `bodies ID...`, `locate ID`. With them nothing in the server reads the Envelope Index or Mail's folder directly when the binary exists: `index_now` and the startup backfill (`ids`, `bodies`), `search_body` dates and status (`meta`, `ids --count`), and the message lookup behind move, archive and reply (`locate`, was a slow JXA scan).
+- Live after the MCP server reconnects (`/mcp`) and the new app is installed (`ditto cli/target/Amail.app ~/Applications/Amail.app`; done 2026-10-24).
+- Exported `handleGetEmail`, `handleSearchBody`, `findMessageLocation`.
 
 ## 2026-10-21
 
