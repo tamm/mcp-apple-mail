@@ -3,7 +3,8 @@
 ## 2026-10-23
 
 - Added `amail mailboxes [--counts]`; `list_mailboxes` runs it when the binary exists (same Full Disk Access cause). Live after `ditto cli/target/Amail.app ~/Applications/Amail.app`; the installed app rejects `mailboxes` until then.
-- Still direct (fails without Full Disk Access): `search_body`, `index_now`, and `get_email`'s metadata read. `amail search` + `amail read` replace them for now.
+- `get_email` runs `amail read` when the binary exists (same Full Disk Access cause; PA report). No `Read:/Flagged:` line on this path; `amail read` lacks flags. Needs the MCP server restarted.
+- Still direct (fails without Full Disk Access): `search_body`, `index_now`. `amail search` + `amail read` replace them for now.
 
 ## 2026-10-21
 

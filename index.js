@@ -1144,6 +1144,19 @@ function handleGetEmail(args) {
   const emailId = args?.email_id;
   if (!emailId) return err("email_id is required.");
 
+  // Terminals lack Full Disk Access, so sqlite3 is denied. Amail.app holds the grant; go through it.
+  // shortcut: no "Read: | Flagged:" line (amail read omits flags), add it to amail read if callers need it.
+  if (existsSync(AMAIL)) {
+    const r = runAmail(["read", String(Number(emailId))], "");
+    if (r.isError) return r;
+    const text = r.content[0].text;
+    const cut = text.indexOf("\n\n");
+    const head = cut < 0 ? text : text.slice(0, cut);
+    const raw = cut < 0 ? "" : text.slice(cut + 2);
+    try { indexEmail(emailId, head.match(/^Subject: (.*)$/m)?.[1], head.match(/^From: (.*)$/m)?.[1], raw); } catch {}
+    return ok(`${head}\n\n${cleanBody(raw)}`);
+  }
+
   // Try direct .emlx file read first (~1ms vs ~3s JXA)
   const emlxPath = findEmlxPath(emailId);
   if (emlxPath) {
