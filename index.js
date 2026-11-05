@@ -141,7 +141,8 @@ function runAppleScript(script, { timeout = 30000 } = {}) {
     if (msg.includes("ETIMEDOUT") || error.killed) {
       throw new Error(`AppleScript timed out (>${timeout / 1000}s). Mail.app may be unresponsive.`);
     }
-    throw new Error(`AppleScript error: ${msg.slice(0, 200)}`);
+    // stderr holds osascript's own message; error.message is "Command failed:" + the whole script.
+    throw new Error(`AppleScript error: ${String(error.stderr || msg).trim()}`);
   }
 }
 
@@ -1388,6 +1389,31 @@ function resolveAttachments(list) {
   return paths;
 }
 
+// Unsent reply/forward windows this server opened, by thread: a second draft on the same thread replaces the first.
+const openDrafts = new Map();
+const threadKey = (account, mode, subject) =>
+  `${account}|${mode}|${subject.replace(/^(\s*(re|fwd?|sv|vs|aw)\s*:\s*)+/i, "").trim().toLowerCase()}`;
+
+// Close an unsent compose window without saving. Never deletes a stored message: if Mail already
+// autosaved the draft, a "Don't Save" sheet appears and is clicked (Mail's own discard of a draft we opened).
+function discardDraft(id, subject) {
+  const name = escapeForAppleScript(subject);
+  runAppleScript(`tell application "Mail"
+    try
+        set o to first outgoing message whose id is ${Number(id)}
+        if (subject of o) is "${name}" then close o saving no
+    end try
+end tell
+delay 0.5
+try
+    tell application "System Events" to tell process "Mail"
+        repeat with w in (every window whose name is "${name}")
+            if exists sheet 1 of w then click button "Don’t Save" of sheet 1 of w
+        end repeat
+    end tell
+end try`);
+}
+
 function handleCompose(args) {
   const mode = args?.mode;
   const body = args?.body || "";
@@ -1433,8 +1459,10 @@ function handleCompose(args) {
       const firstLine = body.split(/\r?\n/).map(l => l.replace(/[*_#`>]/g, "").trim()).find(Boolean).slice(0, 40);
       const savedClip = clipboardText();
 
-      // 1. Open the window, wait for Mail to fill in signature + quote, paste the body at the caret.
-      const open = runAppleScript(`
+      let prevApp = null, draftId = null, subject = "", to = "", cc = "", all = "", title = "";
+      try {
+        // 1. Open the window. On any error after it exists, close it again: Mail autosaves open compose windows.
+        const open = runAppleScript(`
 set prevApp to (path to frontmost application as text)
 tell application "Mail"
     set targetBox to ${sourceExpr}
@@ -1442,10 +1470,23 @@ tell application "Mail"
     if (count of msgs) is 0 then return "Error: Email ${emailId} not found."
     set msg to item 1 of msgs
     set replyMsg to (${action})
-    set the clipboard to (read POSIX file "${escapeForAppleScript(rtfPath)}" as «class RTF »)
-    set AppleScript's text item delimiters to ", "
-    set recips to "|" & ((address of every to recipient of replyMsg) as text) & "|" & ((address of every cc recipient of replyMsg) as text)
-end tell
+    try
+        set the clipboard to (read POSIX file "${escapeForAppleScript(rtfPath)}" as «class RTF »)
+        set AppleScript's text item delimiters to ", "
+        return prevApp & tab & (id of replyMsg) & tab & ((address of every to recipient of replyMsg) as text) & tab & ((address of every cc recipient of replyMsg) as text) & tab & (subject of replyMsg)
+    on error errMsg number errNum
+        close replyMsg saving no
+        error errMsg number errNum
+    end try
+end tell`, { timeout: 60000 });
+        if (open.startsWith("Error:")) return err(open.slice(7));
+        let rest;
+        [prevApp, draftId, to, cc, ...rest] = open.split("\t");
+        draftId = Number(draftId);
+        subject = rest.join("\t");
+
+        // 2. Wait for Mail to fill in signature + quote, then paste the body at the caret.
+        runAppleScript(`
 -- the body (signature + quote) fills in asynchronously; a paste before that is dropped
 delay 1.5
 -- park the compose window over the caller's own window so it doesn't cover the rest of the desk
@@ -1467,40 +1508,51 @@ tell application "System Events" to tell process "Mail"
     delay 0.4
     keystroke "v" using command down
     delay 0.4
-end tell
-return prevApp & recips`, { timeout: 60000 });
-      if (open.startsWith("Error:")) return err(open.slice(7));
-      const [prevApp, to, cc] = open.split("|");
+end tell`, { timeout: 60000 });
 
-      // 2. Files: one at a time — file URL on the clipboard, ⌘V, wait for Mail to finish inserting
-      //    (pasting several at once drops some; keystrokes during the insert lose attachments).
-      for (const p of attachments) {
-        runJxa(`ObjC.import("AppKit");
+        // 3. Files: one at a time — file URL on the clipboard, ⌘V, wait for Mail to finish inserting
+        //    (pasting several at once drops some; keystrokes during the insert lose attachments).
+        for (const p of attachments) {
+          runJxa(`ObjC.import("AppKit");
           var pb = $.NSPasteboard.generalPasteboard; pb.clearContents;
           pb.writeObjects($([$.NSURL.fileURLWithPath(${JSON.stringify(p)})]));`);
-        runAppleScript(`tell application "System Events" to tell process "Mail" to keystroke "v" using command down`);
-        execSync(`sleep ${(0.8 + statSync(p).size / 4e6).toFixed(1)}`); // ponytail: size-based wait; poll Mail's "Message Size" label if this proves flaky
-      }
+          runAppleScript(`tell application "System Events" to tell process "Mail" to keystroke "v" using command down`);
+          execSync(`sleep ${(0.8 + statSync(p).size / 4e6).toFixed(1)}`); // ponytail: size-based wait; poll Mail's "Message Size" label if this proves flaky
+        }
 
-      // 3. Verify: select all, copy, read the clipboard — the editor's real text, ~0.5s.
-      //    Then caret to the top so the window shows the body, and give focus back.
-      runAppleScript(`tell application "System Events" to tell process "Mail"
+        // 4. Verify: select all, copy, read the clipboard — the editor's real text, ~0.5s.
+        //    Then caret to the top so the window shows the body.
+        runAppleScript(`tell application "System Events" to tell process "Mail"
     keystroke "a" using command down
     delay 0.2
     keystroke "c" using command down
     delay 0.3
     key code 126 using command down
 end tell`);
-      const all = clipboardText() || "";
-      const title = runAppleScript(`tell application "System Events" to tell process "Mail" to get name of window 1`);
-      runAppleScript(`tell application "${escapeForAppleScript(prevApp)}" to activate`);
-      if (savedClip !== null) setClipboardText(savedClip);
+        all = clipboardText() || "";
+        title = runAppleScript(`tell application "System Events" to tell process "Mail" to get name of window 1`);
+        if (!all.includes(firstLine)) throw new Error(`Body not found in the ${mode} window after paste (window "${title}").`);
+      } catch (e) {
+        // Nothing may stay open for Tamm to dismiss, or autosave into Drafts.
+        let left = "";
+        if (draftId) try { discardDraft(draftId, subject); } catch (c) { left = ` Window may still be open: ${c.message}`; }
+        return err(`${mode} draft not created; its window was closed without saving. ${e.message}${left}`);
+      } finally {
+        if (prevApp) try { runAppleScript(`tell application "${escapeForAppleScript(prevApp)}" to activate`); } catch {}
+        if (savedClip !== null) setClipboardText(savedClip);
+      }
 
-      const hasBody = all.includes(firstLine);
+      // A second draft on the same thread replaces the first (only drafts this server opened).
+      const key = threadKey(loc.account, mode, subject);
+      const prior = openDrafts.get(key);
+      openDrafts.set(key, { id: draftId, subject });
+      let replaced = false;
+      if (prior && prior.id !== draftId) try { discardDraft(prior.id, prior.subject); replaced = true; } catch {}
+
       const hasQuote = /wrote:|skrev|Forwarded message|Begin forwarded/i.test(all);
-      if (!hasBody) return err(`Body not found in the ${mode} window after paste (window "${title}"). Draft left open for inspection.`);
       return ok([
         `${mode === "reply" ? (replyAll ? "Reply-all" : "Reply") : "Forward"} draft opened for email ${emailId}. Body verified on screen${hasQuote ? ", Mail's quoted original intact" : " (quote not detected — check the window)"}.`,
+        replaced ? "Replaced the earlier unsent draft on this thread." : null,
         `To: ${to || "(none)"}`,
         cc ? `Cc: ${cc}` : null,
         attachments.length ? `Attached: ${attachments.map(p => basename(p)).join(", ")}` : null,
@@ -1739,6 +1791,9 @@ export {
   extractTextFromMultipart,
   parseEmlx,
   handleCompose,
+  threadKey,
+  discardDraft,
+  runAppleScript,
   handleSearchEmails,
   handleIndexNow,
   handleGetEmail,

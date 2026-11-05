@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-11-05
+
+- `draft_reply` / `compose reply|forward`: any failure after the window opens now closes it with `saving no` (new `discardDraft`), so Mail no longer autosaves an empty draft. Before, a refused keystroke left the window open (#62166, #62167 on 5 Nov; same 2-4 Nov).
+- `runAppleScript` errors carry osascript's own stderr in full. They were `error.message.slice(0, 200)`, which is the echoed script, so the real cause was cut off.
+- A second reply/forward on the same thread closes the earlier unsent window this server opened (`openDrafts`, keyed by account, mode, subject minus Re:/Fwd:). The new draft must verify first; if it fails the earlier one stays. A draft Mail already autosaved is discarded via its "Don't Save" sheet (needs Accessibility), never `delete`.
+- Not done: `set content` for the reply body. AGENTS.md ("Reply Drafts") records that it wipes the signature and the quote. A refused keystroke now fails cleanly; the cure is Accessibility for the host process.
+- Exported `threadKey`, `discardDraft`, `runAppleScript` for tests.
+
 ## 2026-10-23
 
 - Added `amail mailboxes [--counts]`; `list_mailboxes` runs it when the binary exists (same Full Disk Access cause). Live after `ditto cli/target/Amail.app ~/Applications/Amail.app`; the installed app rejects `mailboxes` until then.

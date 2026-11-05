@@ -55,7 +55,7 @@ Attachments are stored on disk at `{mboxDir}/{shard}/Attachments/{messageROWID}/
 - Flow: open window → `delay 1.5` (paste before the body loads is silently dropped) → RTF body on clipboard, ⌘V → file URLs on clipboard (JXA `NSPasteboard.writeObjects`), ⌘V → ⌘A ⌘C, `pbpaste` = verification → ⌘↑ → previous app re-activated, text clipboard restored.
 - Needs Accessibility permission for the host process. Window is frontmost ≈1s.
 - `content`/`attachments` readback on a reply window never reflect the GUI. AX tree walks work but take ~17s on a window with images; the clipboard readback takes 0.5s.
-- Mail autosaves open compose windows to Drafts; "stranded drafts" are Mail's autosave, not a server bug.
+- Mail autosaves open compose windows to Drafts; "stranded drafts" are Mail's autosave, not a server bug. So `handleCompose` closes the window with `saving no` (`discardDraft`) on any failure, and when a second reply/forward on the same thread succeeds it discards the earlier window it opened (`openDrafts`, in-memory, this server's own windows only). This is the one exception to "No Delete": an unsent draft we opened ourselves, discarded through Mail's close/"Don't Save", never `delete`.
 - Screenshots: `screencapture -x -o -l $(osascript -e 'tell application "Mail" to get id of first window whose name starts with "Re: "') out.png` — needs Screen Recording permission for the host process (grant, then restart the terminal).
 
 Shard dirs: `Data/`, `Data/X/`, `Data/X/Y/` with Y up to at least 7, and `.partial.emlx` when attachments aren't fully downloaded. `shardDirs()` enumerates; never hard-code ranges (that was the "get_email not found on Sent Mail" bug).
