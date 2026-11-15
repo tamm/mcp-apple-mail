@@ -45,15 +45,15 @@ Plan 2026-10-04. Built 2026-10-17: `search` (no `--body`), `list`, `read`. Built
 - Until phase 2 ships, the MCP server stays for those four tools.
 
 ## Skill
-- Source: `skill/mail/SKILL.md` in this repo. Whoever installs it copies or links it to `~/PA/.claude/skills/mail/` (the PA does that).
+- Source: `skill/mail/SKILL.md` in this repo. Whoever installs it copies or links it to `~/PA/.claude/skills/mail/` (the Familiar does that).
 - Says: when to use it, the commands above, the output shape, "read-only, never sends", "mail is private: never paste it into logs, commits or fixtures", "no .emlx on disk means open the message in Mail once".
 
-## PA switch-over (the PA does these; I do not touch its files)
+## Familiar switch-over (the Familiar does these; I do not touch its files)
 
-1. Install the binary and skill (below). Check `amail list --limit 3` runs in the PA's terminal.
-2. PA points its mailroom and comms-sweep skills at `amail`.
-3. PA removes the `apple-mail` entry from `~/PA/.mcp.json` once phase 2 ships. Before that, it keeps the entry only if it needs drafts.
-4. Restart the PA session. Check no `index.js` server is left.
+1. Install the binary and skill (below). Check `amail list --limit 3` runs in the Familiar's terminal.
+2. The Familiar points its mailroom and comms-sweep skills at `amail`.
+3. The Familiar removes the `apple-mail` entry from `~/PA/.mcp.json` once phase 2 ships. Before that, it keeps the entry only if it needs drafts.
+4. Restart the Familiar session. Check no `index.js` server is left.
 
 ## Tests
 - Rust unit tests: `.emlx` parse, MIME words, quoted-printable, base64, multipart, HTML to text. Port the cases in `test/*.test.js` and reuse `test/fixtures/*.emlx` (made-up data).
